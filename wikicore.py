@@ -5,11 +5,14 @@ Used by both wiki_upload.py (command line) and wiki_upload_gui.pyw (GUI).
 import configparser
 import difflib
 import hashlib
+import io
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 import yaml
@@ -23,28 +26,114 @@ TITLE_CACHE_DAYS = 7
 # Upload warnings that a replacement may ignore: the file exists (that's the point), or the
 # new version equals an older one of the same file.
 REPLACE_OK = {"exists", "duplicateversions"}
+# HTTP answers worth another try: too many requests, and the server being briefly unwell.
+RETRY_HTTP = {429, 500, 502, 503, 504}
+# Characters a wiki file name can't have (MediaWiki's illegal title characters, plus path separators).
+BAD_NAME_CHARS = re.compile(r"[#<>\[\]|{}:/\\]")
+# Files bigger than this go up in pieces of CHUNK_SIZE (MediaWiki's chunked upload): one long request for a
+# big render is what times out or breaks on a shaky connection.
+CHUNKED_ABOVE = 8 * 2**20
+CHUNK_SIZE = 4 * 2**20
+# Seconds to wait for an answer while guessing where a typed wiki's api.php is: a wrong guess shouldn't hang.
+PROBE_TIMEOUT = 8
+# What the wiki's upload warnings and errors mean, in plain words. {0} is the warning's value.
+UPLOAD_PROBLEMS = {
+    "exists": "a file with this name is already on the wiki",
+    "exists-normalized": "a file with nearly this name is already on the wiki (File:{0})",
+    "page-exists": "a page with this name already exists",
+    "was-deleted": "a file with this name was deleted from the wiki before",
+    "duplicate": "the same image is already on the wiki as {0}",
+    "duplicate-archive": "the same image was on the wiki before and was deleted (File:{0})",
+    "duplicateversions": "this is the same as an older version of the wiki's file",
+    "badfilename": "the wiki would rename it to File:{0}",
+    "bad-prefix": "the name starts like a camera's default name ({0}); give it a real name",
+    "thumb": "the name looks like a thumbnail's",
+    "thumb-name": "the name looks like a thumbnail's",
+    "emptyfile": "the file is empty",
+    "filetype-unwanted-type": "the wiki doesn't want .{0} files",
+    "filetype-banned": "the wiki doesn't take this file type",
+    "file-too-large": "the file is too big for the wiki",
+    "fileexists-no-change": "the wiki's file is already exactly this file",
+    "verification-error": "the wiki rejected the file's contents",
+    "permissiondenied": "the bot account may not upload files (check the bot password's grants)",
+    "mustbeloggedin": "not logged in",
+    "ratelimited": "the wiki says too many uploads; try again in a while",
+}
 
 
 class WikiError(Exception):
     pass
 
 
+def describe_upload_problem(j):
+    """A wiki's answer to a failed upload, in plain words: '...; ...' (unknown codes are shown as they come)."""
+    up = j.get("upload", {}) if isinstance(j, dict) else {}
+    parts = []
+    for code, val in (up.get("warnings") or {}).items():
+        if isinstance(val, list):
+            val = ", ".join("File:" + str(v) for v in val) if code == "duplicate" else ", ".join(map(str, val))
+        elif code == "duplicate":
+            val = "File:" + str(val)
+        text = UPLOAD_PROBLEMS.get(code)
+        parts.append(text.format(val) if text else f"{code}: {val}")
+    err = j.get("error") if isinstance(j, dict) else None
+    if err:
+        code = err.get("code", "")
+        text = UPLOAD_PROBLEMS.get(code)
+        parts.append(text.format("") if text else f"{err.get('info') or code}")
+    return "; ".join(parts) or str(j)
+
+
+def _rewind(files):
+    for f in (files or {}).values():
+        f[1].seek(0)
+
+
 # --------------------------------------------------------------------------- wiki access
 
 class Wiki:
-    def __init__(self, api, log=print):
+    def __init__(self, api, log=print, retries=3, timeout=60):
         self.api = api
         self.log = log
+        self.retries = retries       # extra tries after a network error, a 429/5xx answer or an error page
+        self.timeout = timeout       # seconds to wait for an answer (uploads wait longer)
+        self.general = {}            # siteinfo 'general' once site_info() ran: server, articlepath...
         self.s = requests.Session()
         self.s.headers["User-Agent"] = USER_AGENT
         self.csrf = None
         self.user = None
+        self._creds = None           # kept to log in again if the wiki drops the session
+
+    def _request(self, method, files=None, timeout=None, **kw):
+        """One HTTP call, tried again (5s, 10s, 20s later) after a network error, a 429/5xx answer, or an
+        error page instead of the API's JSON (Fandom sometimes sends one with a normal 200)."""
+        for attempt in range(self.retries + 1):
+            last = attempt == self.retries
+            try:
+                r = self.s.request(method, self.api, files=files, timeout=timeout or self.timeout, **kw)
+            except (requests.ConnectionError, requests.Timeout) as ex:
+                if last:
+                    raise
+                why = type(ex).__name__
+            else:
+                if r.status_code not in RETRY_HTTP or last:
+                    r.raise_for_status()
+                    try:
+                        return r.json()
+                    except ValueError:
+                        if last:
+                            raise WikiError("the wiki answered with an error page instead of API output") from None
+                        why = "an error page"
+                else:
+                    why = f"HTTP {r.status_code}"
+            wait = 5 * 2 ** attempt
+            self.log(f"   {why} from the wiki, trying again in {wait}s...")
+            time.sleep(wait)
+            _rewind(files)
 
     def get(self, **params):
         params.update(format="json", formatversion="2")
-        r = self.s.get(self.api, params=params, timeout=60)
-        r.raise_for_status()
-        return r.json()
+        return self._request("GET", params=params)
 
     def get_all(self, **params):
         """GET following 'continue' until done; yields each response."""
@@ -57,23 +146,36 @@ class Wiki:
             cont = j["continue"]
 
     def post(self, files=None, **data):
-        data.update(format="json", formatversion="2")
+        """POST to the API. Once logged in, every call asserts it (assert=user), so a dropped session is
+        noticed instead of acting logged out: the wiki's answer then makes it log in again and retry.
+        An expired edit token is fetched again the same way. maxlag=5 makes it wait while the wiki's
+        database servers lag behind (what bots are asked to do)."""
+        data.update(format="json", formatversion="2", maxlag=5)
+        if self.user and data.get("action") != "login":
+            data["assert"] = "user"
         j = {}
         for attempt in range(5):
-            r = self.s.post(self.api, data=data, files=files, timeout=300)
-            r.raise_for_status()
-            j = r.json()
+            j = self._request("POST", data=data, files=files, timeout=300)
             code = j.get("error", {}).get("code")
             if code in ("ratelimited", "maxlag", "readonly"):
                 wait = 10 * (attempt + 1)
                 self.log(f"   wiki says {code}, waiting {wait}s...")
                 time.sleep(wait)
-                if files:  # rewind file handles before retrying
-                    for f in files.values():
-                        f[1].seek(0)
-                continue
-            return j
+            elif code == "badtoken" and self.user and "token" in data:
+                self.log("   edit token expired, getting a new one...")
+                self.csrf = data["token"] = self._csrf_token()
+            elif code in ("assertuserfailed", "assertnameduserfailed") and self._creds:
+                self.log("   the wiki logged us out, logging in again...")
+                self.login(*self._creds)
+                if "token" in data:
+                    data["token"] = self.csrf
+            else:
+                return j
+            _rewind(files)
         return j
+
+    def _csrf_token(self):
+        return self.get(action="query", meta="tokens")["query"]["tokens"]["csrftoken"]
 
     def page_text(self, title):
         j = self.get(action="query", prop="revisions", rvprop="content", rvslots="main", titles=title)
@@ -128,35 +230,66 @@ class Wiki:
         return out
 
     def login(self, user, password):
+        self.user = None
         tok = self.get(action="query", meta="tokens", type="login")["query"]["tokens"]["logintoken"]
         j = self.post(action="login", lgname=user, lgpassword=password, lgtoken=tok)
         if j.get("login", {}).get("result") != "Success":
             raise WikiError(f"Login failed: {j.get('login', j)}")
-        self.csrf = self.get(action="query", meta="tokens")["query"]["tokens"]["csrftoken"]
+        self.csrf = self._csrf_token()
         self.user = j["login"]["lgusername"]
+        self._creds = (user, password)
         return self.user
 
-    def upload(self, path, filename, text, comment, replace=False):
-        """Upload one file. Returns (ok, message).
+    def upload(self, path, filename, text, comment, replace=False, chunked_above=CHUNKED_ABOVE):
+        """Upload one file. Returns (ok, message); a failure's message is in plain words.
 
         Without replace it never overwrites. With replace, a file of that name may be overwritten (a new
         version; the wiki keeps the file page's text as it is), but only when "it exists" is the wiki's
-        only objection: a duplicate of some other file still stops it.
+        only objection: a duplicate of some other file still stops it. A file bigger than chunked_above
+        goes up in pieces first and is then published from the wiki's stash. The bot's watchlist is
+        left alone.
         """
-        with Path(path).open("rb") as fh:
-            j = self.post(action="upload", filename=filename, text=text, comment=comment,
-                          token=self.csrf, files={"file": (filename, fh)})
+        path = Path(path)
+        common = dict(action="upload", filename=filename, text=text, comment=comment, watchlist="nochange")
+        if path.stat().st_size > chunked_above:
+            key, j = self._send_chunks(path, filename)
+            if not key:
+                return False, describe_upload_problem(j)
+            j = self.post(**common, filekey=key, token=self.csrf)
+        else:
+            with path.open("rb") as fh:
+                j = self.post(**common, token=self.csrf, files={"file": (filename, fh)})
         up = j.get("upload", {})
         if up.get("result") == "Success":
             return True, "uploaded"
         warnings = up.get("warnings") or {}
         if replace and up.get("result") == "Warning" and up.get("filekey") and set(warnings) <= REPLACE_OK:
-            j = self.post(action="upload", filename=filename, filekey=up["filekey"], comment=comment,
-                          ignorewarnings=1, token=self.csrf)
+            j = self.post(**common, filekey=up["filekey"], ignorewarnings=1, token=self.csrf)
             up = j.get("upload", {})
             if up.get("result") == "Success":
                 return True, "replaced"
-        return False, str(up.get("warnings") or j.get("error") or j)
+        return False, describe_upload_problem(j)
+
+    def _send_chunks(self, path, filename):
+        """Put a file in the wiki's upload stash piece by piece. Returns (filekey or None, last answer)."""
+        size, chunk_size = path.stat().st_size, CHUNK_SIZE
+        key, offset, j = None, 0, {}
+        with path.open("rb") as fh:
+            while offset < size:
+                fh.seek(offset)
+                piece = fh.read(chunk_size)
+                data = dict(action="upload", filename=filename, stash=1, filesize=size, offset=offset,
+                            token=self.csrf, ignorewarnings=1)
+                if key:
+                    data["filekey"] = key
+                j = self.post(**data, files={"chunk": (filename, io.BytesIO(piece))})
+                up = j.get("upload", {})
+                if up.get("result") not in ("Continue", "Success") or not up.get("filekey"):
+                    return None, j
+                key = up["filekey"]
+                offset = up.get("offset", offset + len(piece)) if up["result"] == "Continue" else size
+                self.log(f"   {filename}: {min(offset, size) * 100 // size}% sent")
+        return key, j
 
     def file_info(self, names):
         """{name: {'sha1', 'user'} of the file's current version, or None if missing} (batched by 50)."""
@@ -174,6 +307,31 @@ class Wiki:
                 ii = (p.get("imageinfo") or [None])[0]
                 out[n] = {"sha1": ii.get("sha1"), "user": ii.get("user")} if ii and not p.get("missing") else None
         return out
+
+    def files_by_sha1(self, sha1s):
+        """{sha1: [file names on the wiki with that content]} (one lookup per hash, four at a time)."""
+        def one(sha):
+            j = self.get(action="query", list="allimages", aisha1=sha, ailimit=10)
+            return sha, [p["title"].split(":", 1)[1] for p in j.get("query", {}).get("allimages", [])]
+        sha1s = list(dict.fromkeys(s for s in sha1s if s))
+        if not sha1s:
+            return {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return dict(pool.map(one, sha1s))
+
+    def thumb_url(self, name, width=520, height=230):
+        """URL of a thumbnail of the wiki's current version of a file, or None."""
+        j = self.get(action="query", titles="File:" + name, prop="imageinfo", iiprop="url",
+                     iiurlwidth=width, iiurlheight=height)
+        p = (j.get("query", {}).get("pages") or [{}])[0]
+        ii = (p.get("imageinfo") or [{}])[0]
+        return ii.get("thumburl") or ii.get("url")
+
+    def fetch(self, url):
+        """Bytes at a URL, e.g. a thumbnail. Fandom's image server wants a Referer from the wiki (hotlink guard)."""
+        r = self.s.get(url, timeout=60, headers={"Referer": self.api.removesuffix("api.php")})
+        r.raise_for_status()
+        return r.content
 
     # ---- title index for suggestions
 
@@ -201,13 +359,31 @@ class Wiki:
         for j in self.get_all(action="query", list="allpages", apnamespace=0, aplimit="max",
                               apfilterredir="redirects"):
             for p in j["query"]["allpages"]:
-                titles[p["title"]] = ""   # target filled lazily (not needed for ranking)
+                titles[p["title"]] = ""   # a redirect; its target isn't fetched (ranking doesn't need it)
         cache["wikis"][self.api] = {"time": time.time(), "titles": titles}
         TITLE_CACHE.write_text(json.dumps(cache), encoding="utf-8")
         return titles
 
     def site_name(self):
         return self.get(action="query", meta="siteinfo", siprop="general")["query"]["general"]["sitename"]
+
+    def site_info(self):
+        """(site name, max upload size in bytes or None, set of allowed file extensions, may be empty)."""
+        q = self.get(action="query", meta="siteinfo", siprop="general|fileextensions")["query"]
+        exts = {(e.get("ext") or "").lower() for e in q.get("fileextensions", [])} - {""}
+        self.general = q["general"]
+        return q["general"]["sitename"], q["general"].get("maxuploadsize"), exts
+
+    def page_url(self, title):
+        """The address of a page on the wiki, e.g. for 'File:X.png'."""
+        g = self.general
+        server = g.get("server") or self.api.split("/api.php")[0]
+        if server.startswith("//"):
+            server = "https:" + server
+        path = g.get("articlepath") or self.api.removesuffix("api.php") + "index.php?title=$1"
+        if "://" in path:
+            server = ""
+        return server + path.replace("$1", quote(title.replace(" ", "_"), safe="/:()!,'*"))
 
 
 # --------------------------------------------------------------------------- finding a wiki
@@ -243,8 +419,9 @@ def find_wiki(text):
     tried = api_candidates(text)
     for api in tried:
         try:
-            return api, Wiki(api).site_name()
-        except (requests.RequestException, ValueError, KeyError):
+            # a wrong guess shouldn't wait for retries or a slow server's full timeout
+            return api, Wiki(api, retries=0, timeout=PROBE_TIMEOUT).site_name()
+        except (requests.RequestException, WikiError, ValueError, KeyError):
             continue
     raise WikiError(f"No wiki found for '{text}' (tried {', '.join(tried) or 'nothing'}).")
 
@@ -253,6 +430,36 @@ def find_wiki(text):
 
 def load_config():
     return yaml.safe_load((HERE / "config.yaml").read_text(encoding="utf-8"))
+
+
+def site_key(api):
+    """'https://x.fandom.com/de/api.php' -> 'x.fandom.com/de'; 'https://example.org/w/api.php' -> 'example.org/w'."""
+    return api.split("://", 1)[-1].removesuffix("/api.php").rstrip("/").lower()
+
+
+def _merge(base, over):
+    """base with over laid on top: dicts merge key by key, anything else is replaced."""
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def config_for(cfg, api):
+    """The config for one wiki: the top level, with that wiki's section under 'wikis' laid on top.
+
+    The section is named after the wiki's address without https:// and /api.php
+    ('ratchetandclank.fandom.com', 'ratchetandclank.fandom.com/de'). A section named after the bare host
+    also counts, except for a Fandom language wiki (the German wiki isn't the English one).
+    """
+    wikis = {str(k).lower(): v or {} for k, v in (cfg.get("wikis") or {}).items()}
+    key = site_key(api)
+    host, _, path = key.partition("/")
+    over = wikis.get(key)
+    if over is None and not re.fullmatch(r"[a-z]{2,3}(-[a-z]+)?", path):
+        over = wikis.get(host)
+    base = {k: v for k, v in cfg.items() if k != "wikis"}
+    return _merge(base, over or {})
 
 
 def load_credentials(api=None):
@@ -309,21 +516,37 @@ def game_category_name(game):
     return game["link"] if game["appendix"] else game["shortname"]
 
 
-def game_from_hint(hint, games):
-    """'RA', 'Rift Apart', 'R&C (2016)', 'rc16' -> game code, or None."""
+def game_from_hint(hint, games, aliases=None):
+    """'RA', 'Rift Apart', 'R&C (2016)', 'rc16' -> game code, or None.
+
+    aliases: config's game_aliases ({'what a filename says': code}), checked first.
+    """
     if not hint:
         return None
     h = hint.strip().lower()
+    for alias, code in (aliases or {}).items():
+        if str(alias).strip().lower() == h and code in games:
+            return code
     for code, g in games.items():
         names = {code.lower(), g["shortname"].lower(), g["link"].lower(), game_category_name(g).lower()}
         if h in names:
             return code
-    # loose: "R&C (2016)" vs "Ratchet & Clank (2016 game)"
-    year = re.search(r"(19|20)\d\d", h)
-    for code, g in games.items():
-        if year and year.group(0) in g["link"] and ("r&c" in h or "ratchet" in h):
-            return code
-    return None
+    # loose: a year ("R&C (2016)" -> "Ratchet & Clank (2016 game)"); when several games have that year,
+    # the rest of the hint must match words or initials of the game's name.
+    year = re.search(r"(?:19|20)\d\d", h)
+    if not year:
+        return None
+    found = [c for c, g in games.items() if year.group(0) in g["link"]]
+    if len(found) > 1:
+        rest = h.replace(year.group(0), "")
+        words, letters = _words(rest), "".join(re.findall(r"[a-z]", rest))
+
+        def fits(g):
+            name_words = re.findall(r"[a-z]+", g["link"].lower())
+            initials = "".join(w[0] for w in name_words)
+            return bool(words & set(name_words)) or (letters and initials.startswith(letters))
+        found = [c for c in found if fits(games[c])]
+    return found[0] if len(found) == 1 else None
 
 
 # --------------------------------------------------------------------------- filename parsing
@@ -341,6 +564,57 @@ def split_filename(stem, suffixes):
         hint = m.group(1).strip()
         s = s[: m.start()]
     return s.strip(), hint
+
+
+def singular_forms(s):
+    """Pages a plural subject may mean, likeliest first: 'Enemies' -> 'Enemy', 'Bosses' -> 'Boss', 'Darters' -> 'Darter'."""
+    out = []
+    if s.endswith("ies"):
+        out.append(s[:-3] + "y")
+    if s.endswith("es"):
+        out.append(s[:-2])
+    if s.endswith("s") and not s.endswith("ss"):
+        out.append(s[:-1])
+    return out
+
+
+def wiki_name(name):
+    """A file name as the wiki stores it: underscores are spaces, runs of spaces are one, first letter capital."""
+    n = re.sub(r"[ _]+", " ", name).strip()
+    return n[:1].upper() + n[1:]
+
+
+def name_problems(name, size=None, max_size=None, exts=()):
+    """Errors that stop a wiki taking this file: bad characters, a file type it doesn't allow, too big."""
+    out = []
+    bad = sorted(set(BAD_NAME_CHARS.findall(name)))
+    if bad:
+        out.append(("error", f"the file name can't contain {' '.join(bad)}"))
+    if len(name.encode("utf-8")) > 240:
+        out.append(("error", "the file name is too long (240 bytes at most)"))
+    ext = Path(name).suffix.lower().lstrip(".")
+    if exts and ext not in exts:
+        out.append(("error", f"this wiki doesn't take .{ext} files"))
+    if size and max_size and size > max_size:
+        out.append(("error", f"too big for this wiki ({size / 2**20:.1f} MB; it takes up to {max_size / 2**20:.0f} MB)"))
+    return out
+
+
+CLASH = "the same upload name as "
+
+
+def mark_name_clashes(entries):
+    """Mark files still to upload whose upload names are the same (as the wiki sees names). Run it over the
+    whole batch after any rename: it clears old marks first."""
+    seen = {}
+    for e in entries:
+        e.notes = [(lvl, t) for lvl, t in e.notes if not t.startswith(CLASH)]
+        if e.status not in ("done", "same"):
+            seen.setdefault(wiki_name(e.upload_name), []).append(e)
+    for group in seen.values():
+        for e in group if len(group) > 1 else ():
+            others = ", ".join(x.local for x in group if x is not e)
+            e.notes.append(("error", CLASH + others))
 
 
 def lower_first(s, proper):
@@ -432,8 +706,8 @@ class Entry:
     status: str = "pending"      # pending / uploading / done / failed / same (identical file on the wiki)
     include: bool = True
     custom_text: str | None = None   # set when the user hand-edits the page text
-    link_plural: bool = False
-    kind_locked: bool = False        # user picked the kind; don't overwrite with detection
+    link_target: str = ""            # the singular page a plural subject links ("Darters" -> "Darter")
+    kind_locked: bool = False       # user picked the kind; don't overwrite with detection
     default_game: str | None = None  # the batch's "game if unclear"
     game_source: str = ""            # filename / article / default / you
     game_reason: str = ""
@@ -441,6 +715,11 @@ class Entry:
     replace: bool = False            # a different file of this name is on the wiki: uploading replaces it
     wiki_user: str = ""              # who uploaded the wiki's current version
     include_locked: bool = False     # user (un)checked it; don't overwrite with the automatic choice
+    rel: str = ""                    # path inside the scanned folder ("sub/x.png"); the log's key
+
+    @property
+    def local(self):
+        return self.rel or self.path.name
 
     @property
     def worst(self):
@@ -452,17 +731,28 @@ class Analyzer:
     """Holds wiki state (games, title index, link templates) and analyses entries."""
 
     def __init__(self, cfg, log=print, api=None):
-        self.cfg = cfg
+        """cfg: config.yaml as loaded; this wiki's section under 'wikis' is applied here (config_for)."""
         self.log = log
         self.api = api or cfg["api"]
+        self.cfg = config_for(cfg, self.api)
         self.wiki = Wiki(self.api, log=log)
         self.site_name = self.api
         self.games = {}
         self.titles = {}
         self.has_infobox = self.has_ref = True
+        self.max_size = None         # the wiki's upload limit in bytes
+        self.exts = set()            # file types it takes (empty: unknown, not checked)
         self._glinks = {}
         self._cat_exists = {}
         self._own = None
+        self._sha = {}               # (path, size, mtime) -> sha1, so rechecks don't hash again
+
+    def sha1(self, path):
+        st = Path(path).stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+        if key not in self._sha:
+            self._sha[key] = file_sha1(path)
+        return self._sha[key]
 
     def own_accounts(self):
         """Accounts whose files are yours: the bot's account plus config's own_accounts (lowercase)."""
@@ -481,7 +771,7 @@ class Analyzer:
         A wiki without Module:Codename has no games: files get no game, game link or source.
         Without {{infobox file}} the description goes under a Summary heading instead.
         """
-        self.site_name = self.wiki.site_name()
+        self.site_name, self.max_size, self.exts = self.wiki.site_info()
         self.games = load_games(self.wiki)
         have = self.wiki.page_info(["Template:Infobox file", "Template:Ref"])
         self.has_infobox = have["Template:Infobox file"]["exists"]
@@ -497,33 +787,42 @@ class Analyzer:
             self._glinks[code] = game_link(self.wiki, code, self.games[code])
         return self._glinks[code]
 
-    def scan(self, folder, default_game=None, done_names=()):
-        """done_names: read_log's {local name: uploaded as} (a plain set of names works too)."""
+    def scan(self, folder, default_game=None, done_names=(), subfolders=False):
+        """done_names: read_log's {local name: uploaded as} (a plain set of names works too).
+        subfolders: also take images in subfolders (their log key is 'sub/name.png')."""
         if not isinstance(done_names, dict):
             done_names = {n: n for n in done_names}
-        files = sorted(p for p in Path(folder).iterdir()
-                       if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
+        folder = Path(folder)
+        found = folder.rglob("*") if subfolders else folder.iterdir()
+        files = sorted((p for p in found if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
+                       key=lambda p: p.relative_to(folder).as_posix().lower())
         entries = []
         for f in files:
+            rel = f.relative_to(folder).as_posix()
             subj, hint = split_filename(f.stem, self.cfg["suffixes"])
-            e = Entry(path=f, subject=subj, upload_name=done_names.get(f.name) or f.name,
-                      default_game=default_game)
-            hinted = game_from_hint(hint, self.games)
+            e = Entry(path=f, subject=subj, upload_name=done_names.get(rel) or f.name,
+                      default_game=default_game, rel=rel)
+            hinted = game_from_hint(hint, self.games, self.cfg.get("game_aliases"))
             if hinted:
                 e.game, e.game_source, e.game_reason = hinted, "filename", f"the filename ('from {hint}')"
-            e.logged = f.name in done_names
+            e.logged = rel in done_names
             entries.append(e)
         self.analyse(entries)
+        mark_name_clashes(entries)
         return entries
 
     def analyse(self, entries):
-        """(Re)check subjects and files on the wiki; fill game, kind, notes, suggestions and upload state."""
+        """(Re)check subjects and files on the wiki; fill game, kind, notes, suggestions and upload state.
+
+        Name clashes inside the batch need the whole batch: run mark_name_clashes over it afterwards.
+        """
         subjects = [e.subject for e in entries]
-        singulars = [s[:-1] for s in subjects if s.endswith("s")]
+        singulars = [s for x in subjects for s in singular_forms(x)]
         info = self.wiki.page_info(subjects + singulars, content=True)
         files = self.wiki.file_info([e.upload_name for e in entries])
+        same = self.wiki.files_by_sha1([self.sha1(e.path) for e in entries if e.status != "uploading"])
         for e in entries:
-            self._analyse_one(e, info, files)
+            self._analyse_one(e, info, files, same)
 
     def _pick_game(self, e, i):
         """Game from the article's '<X> in <game>' categories, unless the filename or the user chose one."""
@@ -543,13 +842,14 @@ class Analyzer:
             e.game_reason = "the default"
             e.notes.append(("warn", f"the article covers {names}, not the default game; pick the game"))
 
-    def _analyse_one(self, e, info, files):
-        e.notes, e.suggestions, e.link_plural = [], [], False
+    def _analyse_one(self, e, info, files, same=None):
+        e.notes, e.suggestions, e.link_target = [], [], ""
         i = info.get(e.subject) or {"exists": False}
-        if not i["exists"] and e.subject.endswith("s") and info.get(e.subject[:-1], {}).get("exists"):
-            e.link_plural = True
-            i = info[e.subject[:-1]]
-            e.notes.append(("info", f"plural: links the singular page '{e.subject[:-1]}'"))
+        if not i["exists"]:
+            one = next((s for s in singular_forms(e.subject) if info.get(s, {}).get("exists")), None)
+            if one:
+                e.link_target, i = one, info[one]
+                e.notes.append(("info", f"plural: links the singular page '{one}'"))
         self._pick_game(e, i)
         game = self.games.get(e.game)
         if not e.game and self.games:
@@ -577,6 +877,15 @@ class Analyzer:
         if not e.kind and not any("kind unknown" in t for _, t in e.notes):
             e.notes.append(("warn", "kind unknown"))
         self._file_state(e, files.get(e.upload_name))
+        if e.status in ("pending", "failed"):
+            e.notes += name_problems(e.upload_name, e.path.stat().st_size, self.max_size, self.exts)
+            sha = self.sha1(e.path) if same else None
+            elsewhere = [n for n in (same or {}).get(sha, []) if wiki_name(n) != wiki_name(e.upload_name)]
+            if elsewhere:
+                e.notes.append(("warn", "this image is already on the wiki as "
+                                + ", ".join(f"File:{n}" for n in elsewhere)))
+                if not e.include_locked:
+                    e.include = False
         cat = self.category(e)
         if cat and not self.category_exists(cat):
             e.notes.append(("warn", f"[[Category:{cat}]] does not exist yet"))
@@ -599,7 +908,7 @@ class Analyzer:
             elif e.status == "pending":
                 auto_include(True)
             return
-        if wiki_file["sha1"] == file_sha1(e.path):
+        if wiki_file["sha1"] == self.sha1(e.path):
             e.status = "done" if e.logged or e.status == "done" else "same"
             e.include = False
             e.notes.append(("info", "identical to the file on the wiki"))
@@ -635,16 +944,21 @@ class Analyzer:
             return e.custom_text
         cfg = self.cfg
         kind = cfg["kinds"].get(e.kind or "", {"article": "", "lowercase": False})
-        target = e.subject[:-1] if e.link_plural else e.subject
-        suffix = "s" if e.link_plural else ""
-        article = "All" if e.link_plural else kind["article"]
-        if e.subject.split(" ")[0] in cfg["honorifics"]:
+        target = e.link_target or e.subject
+        article = "All" if e.link_target else kind["article"]
+        if e.subject.split(" ")[0] in (cfg.get("honorifics") or []):
             article = ""
-        shown = lower_first(target, set(cfg["proper_nouns"])) if kind["lowercase"] else target
-        if shown == target or shown[:1].lower() + shown[1:] == target[:1].lower() + target[1:]:
-            link = f"[[{shown}]]{suffix}"              # first letter is case-insensitive
-        else:
-            link = f"[[{target}|{shown}]]{suffix}"
+        lowered = kind["lowercase"] and lower_first(target, set(cfg.get("proper_nouns") or [])) != target
+        shown = e.subject[:1].lower() + e.subject[1:] if lowered else e.subject
+
+        def same(a, b):                                # a link's first letter is case-insensitive
+            return a[:1].lower() + a[1:] == b[:1].lower() + b[1:]
+        if same(shown, target):
+            link = f"[[{shown}]]"
+        elif same(shown[:len(target)], target):        # "[[Darter]]s", "[[Boss]]es"
+            link = f"[[{shown[:len(target)]}]]{shown[len(target):]}"
+        else:                                          # "[[Enemy|Enemies]]"
+            link = f"[[{target}|{shown}]]"
         g = f" from {self.glink(e.game)}" if e.game in self.games else ""
         desc = f"{article} {link}".strip() + g + "."
         if self.has_infobox:
@@ -667,8 +981,13 @@ def file_sha1(path):
     return h.hexdigest()
 
 
-def read_log(folder):
-    """{local file name: name it was uploaded as} for every OK line (older lines lack the second name)."""
+def read_log(folder, api=None, legacy_api=None):
+    """{local file name: name it was uploaded as} for every OK line for this wiki.
+
+    Lines are  OK <tab> local name <tab> uploaded as <tab> wiki api <tab> time  (FAIL lines have the reason
+    in place of 'uploaded as'). Older lines lack the later fields: they count for legacy_api, the wiki the
+    log was written for back then (config.yaml's api), or for every wiki when that isn't given.
+    """
     log = Path(folder) / LOG_NAME
     if not log.exists():
         return {}
@@ -676,10 +995,16 @@ def read_log(folder):
     for line in log.read_text(encoding="utf-8").splitlines():
         if line.startswith("OK\t"):
             parts = line.split("\t")
+            line_api = parts[3] if len(parts) > 3 and parts[3] else legacy_api
+            if api and line_api and line_api != api:
+                continue
             out[parts[1]] = parts[2] if len(parts) > 2 and parts[2] else parts[1]
     return out
 
 
-def append_log(folder, ok, name, why="", uploaded_as=None):
+def append_log(folder, ok, name, why="", uploaded_as=None, api=""):
+    when = time.strftime("%Y-%m-%d %H:%M:%S")
+    why = re.sub(r"\s+", " ", str(why))
     with (Path(folder) / LOG_NAME).open("a", encoding="utf-8") as lf:
-        lf.write(f"OK\t{name}\t{uploaded_as or name}\n" if ok else f"FAIL\t{name}\t{why}\n")
+        lf.write(f"OK\t{name}\t{uploaded_as or name}\t{api}\t{when}\n" if ok
+                 else f"FAIL\t{name}\t{why}\t{api}\t{when}\n")

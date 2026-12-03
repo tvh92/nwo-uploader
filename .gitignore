@@ -4,3 +4,4 @@ _title_cache.json
 _tmp/
 __pycache__/
 *.pyc
+_logs/

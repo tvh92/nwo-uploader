@@ -26,8 +26,6 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 def cmd_prepare(args):
     cfg = wc.load_config()
-    if args.kind and args.kind not in cfg["kinds"]:
-        sys.exit(f"Unknown kind '{args.kind}'. Known: {', '.join(cfg['kinds'])}")
     folder = Path(args.folder)
     review = folder / REVIEW_NAME
     if review.exists() and not args.force:
@@ -40,23 +38,42 @@ def cmd_prepare(args):
         except wc.WikiError as ex:
             sys.exit(str(ex))
     an = wc.Analyzer(cfg, api=api)
+    if args.kind and args.kind not in an.cfg["kinds"]:
+        sys.exit(f"Unknown kind '{args.kind}'. Known: {', '.join(an.cfg['kinds'])}")
     an.load()
-    if args.game and args.game not in an.games:
-        sys.exit(f"Unknown game code '{args.game}'. Known: {', '.join(an.games)}")
-    entries = an.scan(folder, default_game=args.game, done_names=wc.read_log(folder))
+    game = args.game or an.cfg.get("default_game") or None
+    if game and game not in an.games:
+        if args.game:
+            sys.exit(f"Unknown game code '{args.game}'. Known: {', '.join(an.games)}")
+        game = None                      # config's default_game isn't on this wiki
+    entries = an.scan(folder, default_game=game, done_names=wc.read_log(folder, an.api, cfg["api"]),
+                      subfolders=args.subfolders)
     if not entries:
         sys.exit("No image files found.")
     if args.kind:
         for e in entries:
             e.kind, e.kind_locked, e.kind_reason = args.kind, True, "--kind"
         an.analyse(entries)
+        wc.mark_name_clashes(entries)
 
+    lines, warn_count = review_lines(an, entries, game, args.kind, args.category or [])
+    review.write_text("\n".join(lines), encoding="utf-8")
+    print(f"Wrote {review} ({len(entries)} files, {warn_count} warnings)")
+
+
+def review_lines(an, entries, game=None, kind=None, categories=()):
+    """The review file's lines for a scanned batch, and how many warnings they carry.
+
+    A file the GUI would leave unchecked (the same image is already on the wiki under another name, it's
+    logged as uploaded but gone from the wiki, someone else's file it would replace) is written as a
+    '#===' block: left out until you make it '===='."""
     lines = [
         f"# Wiki: {an.api}  ({an.site_name})",
-        f"# Batch: game if unclear={args.game or '(none)'}  kind={args.kind or '(from articles)'}",
+        f"# Batch: game if unclear={game or '(none)'}  kind={kind or '(from articles)'}",
         "# Edit freely. Each file starts at a '==== filename' line; everything until the next",
         "# '====' line is uploaded as that file's page. Lines starting with '#' are notes and",
-        "# are never uploaded. Delete a whole block to skip that file.",
+        "# are never uploaded. Delete a whole block to skip that file. A file in a subfolder is",
+        "# named with its folder ('sub/x.png') and uploaded under its own name ('x.png').",
         f"# '==== name {REPLACE_MARK}' uploads a new version of the wiki's file of that name; the wiki",
         "# keeps that file's page text. A '#=== name' line is a file left out: make it '====' to add it.",
         "",
@@ -66,7 +83,7 @@ def cmd_prepare(args):
         if e.status in ("done", "same"):
             continue
         mark = f" {REPLACE_MARK}" if e.replace else ""
-        lines.append(f"{'====' if e.include or not e.replace else '#==='} {e.path.name}{mark}")
+        lines.append(f"{'====' if e.include else '#==='} {e.local}{mark}")
         if e.game_reason and e.game:
             lines.append(f"# game: {e.game} (from {e.game_reason})")
         if e.kind_reason and e.kind_reason != "--kind":
@@ -75,9 +92,8 @@ def cmd_prepare(args):
             lines.append(f"# {'WARNING: ' if lvl != 'info' else 'note: '}{text}")
             warn_count += lvl != "info"
         if not e.replace:            # a replacement's page text is never used
-            lines.append(an.page_text(e, args.category or []))
-    review.write_text("\n".join(lines), encoding="utf-8")
-    print(f"Wrote {review} ({len(entries)} files, {warn_count} warnings)")
+            lines.append(an.page_text(e, categories))
+    return lines, warn_count
 
 
 def parse_review(path):
@@ -106,13 +122,13 @@ def cmd_upload(args):
         sys.exit(f"No {REVIEW_NAME} in that folder. Run 'prepare' first.")
     api, entries = parse_review(review)
     api = api or cfg["api"]
-    done = wc.read_log(folder)
+    done = wc.read_log(folder, api, cfg["api"])
     wiki = wc.Wiki(api)
-    on_wiki = wiki.file_info([n for n, _, r in entries if r])
+    on_wiki = wiki.file_info([Path(n).name for n, _, r in entries if r])
     todo = []
     for n, t, r in entries:
         if r:      # replace only while it still differs from the wiki's copy
-            if (folder / n).exists() and (on_wiki.get(n) or {}).get("sha1") != wc.file_sha1(folder / n):
+            if (folder / n).exists() and (on_wiki.get(Path(n).name) or {}).get("sha1") != wc.file_sha1(folder / n):
                 todo.append((n, t, r))
         elif n not in done:
             todo.append((n, t, r))
@@ -130,18 +146,29 @@ def cmd_upload(args):
     try:
         user, pw = wc.load_credentials(api)
         print(f"Logged in as {wiki.login(user, pw)}")
+        wiki.site_info()                 # for the file pages' addresses printed below
     except wc.WikiError as ex:
         sys.exit(str(ex))
 
+    wcfg = wc.config_for(cfg, api)
     ok = fail = 0
-    for n, text, repl in todo:
-        comment = args.comment or (cfg.get("reupload_comment") if repl else None) or cfg["comment"]
-        good, why = wiki.upload(folder / n, n, text, comment, replace=repl)
-        wc.append_log(folder, good, n, why)
+    for i, (n, text, repl) in enumerate(todo, 1):
+        comment = args.comment or (wcfg.get("reupload_comment") if repl else None) or wcfg["comment"]
+        name = Path(n).name
+        try:
+            good, why = wiki.upload(folder / n, name, text, comment, replace=repl)
+        except Exception as ex:  # noqa: BLE001  (network trouble after retries: note it, go on)
+            good, why = False, f"{type(ex).__name__}: {ex}"
+        try:
+            wc.append_log(folder, good, n, why, uploaded_as=name, api=api)
+        except OSError as ex:
+            print(f"      (couldn't write {wc.LOG_NAME}: {ex})")
         ok += good
         fail += not good
-        print(f"{'REPL' if why == 'replaced' else 'OK  '}  {n}" if good else f"FAIL  {n}: {why}")
-        time.sleep(cfg.get("delay_seconds", 1))
+        print(f"{'REPL' if why == 'replaced' else 'OK  '}  {n}  {wiki.page_url('File:' + wc.wiki_name(name))}"
+              if good else f"FAIL  {n}: {why}")
+        if i < len(todo):
+            time.sleep(wcfg.get("delay_seconds", 1))
     print(f"\nDone: {ok} uploaded, {fail} failed. Rerun 'upload' to retry failures.")
 
 
@@ -153,10 +180,12 @@ def main():
     p.add_argument("folder")
     p.add_argument("--wiki", help="wiki to upload to: a Fandom name (ratchetandclank), a Fandom address "
                                   "(with language: x.fandom.com/de) or any MediaWiki address; default from config")
-    p.add_argument("--game", help="game if unclear (Module:Codename code, e.g. rc16, ra); 'from RA' in a "
-                                  "filename or an article categorised for one game wins over it")
+    p.add_argument("--game", help="game if unclear (Module:Codename code, e.g. rc16, ra; default: the wiki's "
+                                  "default_game in config.yaml); 'from RA' in a filename or an article "
+                                  "categorised for one game wins over it")
     p.add_argument("--kind", help="force one kind for all files (default: read from each article)")
     p.add_argument("--category", action="append", help="extra category (repeatable), without 'Category:'")
+    p.add_argument("--subfolders", action="store_true", help="also take images in subfolders")
     p.add_argument("--force", action="store_true", help="overwrite an existing review file")
     p.set_defaults(func=cmd_prepare)
 

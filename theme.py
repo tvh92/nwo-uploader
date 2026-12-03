@@ -331,3 +331,40 @@ def themed_scrolled_text(master, tk, ttk, **kw):
     track(text, background="field", foreground="fg", insertbackground="fg", selectbackground="accent",
           selectforeground="select_fg", highlightbackground="border", highlightcolor="accent")
     return frame, text
+
+
+UI_SCALES = ("75%", "90%", "100%", "110%", "125%", "150%", "175%", "200%")
+_BASE_FONT_SIZES: dict[str, int] = {}
+
+
+def apply_ui_scale(root, ttk, percent: int) -> float:
+    """Resize every named Tk font (and list rows) to ``percent`` of its default; returns the factor.
+
+    All widgets use Tk's named fonts, which update live, so the window re-lays itself out without a
+    restart. Same as the NWO Asset Browser's UI scale; fonts of your own can follow the returned factor.
+    """
+
+    from tkinter import font as tkfont
+
+    factor = max(50, min(300, percent)) / 100.0
+    for name in ("TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont", "TkHeadingFont",
+                 "TkCaptionFont", "TkSmallCaptionFont", "TkIconFont", "TkTooltipFont"):
+        try:
+            named = tkfont.nametofont(name, root=root)
+        except Exception:
+            continue
+        base = _BASE_FONT_SIZES.setdefault(name, int(named.cget("size")) or -12)
+        size = round(base * factor)
+        named.configure(size=size if size else (1 if base > 0 else -1))
+    # Bold named font for the accent button; follows the default size.
+    default = tkfont.nametofont("TkDefaultFont", root=root)
+    try:
+        accent_font = tkfont.nametofont("AccentButtonFont", root=root)
+        accent_font.configure(family=default.cget("family"), size=default.cget("size"), weight="bold")
+    except Exception:
+        # Keep the Font object alive: tkinter deletes a named font when its Python object is collected.
+        root._accent_button_font = tkfont.Font(root=root, name="AccentButtonFont", family=default.cget("family"),
+                                               size=default.cget("size"), weight="bold")
+    linespace = tkfont.nametofont("TkDefaultFont", root=root).metrics("linespace")
+    ttk.Style(root).configure("Treeview", rowheight=int(linespace * 1.35) + 2)
+    return factor

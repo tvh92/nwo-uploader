@@ -54,5 +54,18 @@ detect:
 honorifics: [Mr., Mrs., Ms., Dr., Captain, Admiral, General, Commander, Chairman, President, Sergeant, Emperor, Queen, King, Lord, Sir, Lady]
 
 # First words (or whole names) that stay capitalised even when lowercase is on.
-proper_nouns: [Blarg, Zurkon, Gadgetron, Drek, Nefarious, Thug, Thugs-4-Less, Tyhrranoid, Cragmite,
-               Goon-4-Less, Vullard, Agorian, Zoni, Nefarious', Qwark, Lombax, Markazian, Valkyrie]
+proper_nouns: []
+
+# The game preselected as "Game if unclear" (a Module:Codename code), and names a filename may use
+# for a game ("from <name>") beyond its code, short name and article name: {name: code}.
+default_game: ""
+game_aliases: {}
+
+# Settings for one wiki, laid over everything above. A section is named after the wiki's address
+# without https:// and /api.php: "ratchetandclank.fandom.com", "ratchetandclank.fandom.com/de",
+# "example.org/w". Lists and plain values replace the ones above; maps (kinds, detect...) are merged.
+wikis:
+  ratchetandclank.fandom.com:
+    default_game: ra
+    proper_nouns: [Blarg, Zurkon, Gadgetron, Drek, Nefarious, Thug, Thugs-4-Less, Tyhrranoid, Cragmite,
+                   Goon-4-Less, Vullard, Agorian, Zoni, Nefarious', Qwark, Lombax, Markazian, Valkyrie]
