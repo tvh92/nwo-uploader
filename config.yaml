@@ -1,0 +1,58 @@
+api: https://ratchetandclank.fandom.com/api.php
+comment: Batch upload
+reupload_comment: Improved version   # edit summary when a changed file replaces the wiki's copy
+
+# Accounts whose files count as yours: a changed local file replaces their upload without asking
+# (it is checked for upload by default). The bot account from credentials.ini is always included.
+own_accounts: []
+delay_seconds: 1
+
+# Words stripped from the end of a filename to find the subject
+# ("Warbot from R&C (2016) render 2.png" -> "Warbot"). Longest match wins.
+suffixes: [render, screen, screenshot, model, icon, concept art, artwork, texture]
+
+# What each --kind produces.
+#   article:   word before the link ("" for none)
+#   lowercase: lowercase the first letter of the link text (toxic crab, telepathopus)
+#   category:  first half of the category; " from <game>" is added
+kinds:
+  enemy:     {article: The, lowercase: true,  category: Enemy images}
+  character: {article: "",  lowercase: false, category: Character images}
+  weapon:    {article: The, lowercase: false, category: Weapon images}
+  gadget:    {article: The, lowercase: false, category: Gadget images}
+  vehicle:   {article: The, lowercase: false, category: Vehicle images}
+  item:      {article: The, lowercase: true,  category: Item images}
+  location:  {article: "",  lowercase: false, category: Location images}
+  species:   {article: The, lowercase: true,  category: Species images}
+
+# How the kind is read from the subject's article (first match wins):
+#   1. a "<prefix> in <game>" category for the chosen game, 2. one for any game,
+#   3. the infobox template, 4. a plain category.
+detect:
+  category_prefixes:
+    Enemies: enemy
+    Bosses: enemy
+    Characters: character
+    Weapons: weapon
+    Gadgets: gadget
+    Vehicles: vehicle
+    Items: item
+    Locations: location
+  infoboxes:
+    infobox unit: enemy
+    infobox character: character
+    infobox weapon: weapon
+    infobox gadget: gadget
+    infobox vehicle: vehicle
+    infobox item: item
+    infobox location: location
+    infobox planet: location
+  plain_categories:
+    Species: species
+
+# Titles that mean "this is a named individual": no article is added.
+honorifics: [Mr., Mrs., Ms., Dr., Captain, Admiral, General, Commander, Chairman, President, Sergeant, Emperor, Queen, King, Lord, Sir, Lady]
+
+# First words (or whole names) that stay capitalised even when lowercase is on.
+proper_nouns: [Blarg, Zurkon, Gadgetron, Drek, Nefarious, Thug, Thugs-4-Less, Tyhrranoid, Cragmite,
+               Goon-4-Less, Vullard, Agorian, Zoni, Nefarious', Qwark, Lombax, Markazian, Valkyrie]

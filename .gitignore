@@ -1,0 +1,6 @@
+credentials.ini
+_settings.json
+_title_cache.json
+_tmp/
+__pycache__/
+*.pyc
