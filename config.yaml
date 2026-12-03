@@ -6,6 +6,9 @@ reupload_comment: Improved version   # edit summary when a changed file replaces
 # (it is checked for upload by default). The bot account from credentials.ini is always included.
 own_accounts: []
 delay_seconds: 1
+# Each upload start drops lines older than this many hours from a folder's _upload_log.txt (0: keep all).
+# Files already on the wiki are recognised by their contents, so old lines aren't needed.
+upload_log_hours: 6
 
 # Words stripped from the end of a filename to find the subject
 # ("Warbot from R&C (2016) render 2.png" -> "Warbot"). Longest match wins.

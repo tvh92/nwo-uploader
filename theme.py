@@ -22,7 +22,7 @@ def windows_prefers_dark() -> bool:
 
 TOOLTIP_COLORS = {"background": "#fffbe6", "foreground": "#1f2937"}
 
-# The Asset Browser's palettes, plus row_* tints for the file list (warn/error/done/failed rows).
+# The Asset Browser's palettes, plus row_* tints for the file list (warn/error/done rows).
 PALETTES = {
     "dark": {
         "bg": "#1e1f22", "panel": "#2b2d31", "field": "#26282c", "fg": "#e6e6e6", "muted": "#9aa0a6",
@@ -33,7 +33,7 @@ PALETTES = {
         "tooltip_bg": "#2b2d31", "tooltip_fg": "#e6e6e6",
         "canvas": "#2b2b2b", "tile_text": "#777777",
         "ok": "#34d399", "error": "#f87171", "running": "#60a5fa",
-        "row_warn": "#3d3519", "row_error": "#452424", "row_done": "#1c3a2b", "row_failed": "#5a2222",
+        "row_warn": "#3d3519", "row_error": "#452424", "row_done": "#1c3a2b",
     },
     "light": {
         "bg": "#f0f0f0", "panel": "#e1e1e1", "field": "#ffffff", "fg": "#1f2937", "muted": "#6b7280",
@@ -44,7 +44,7 @@ PALETTES = {
         "tooltip_bg": "#fffbe6", "tooltip_fg": "#1f2937",
         "canvas": "#d9dce1", "tile_text": "#6b7280",
         "ok": "#047857", "error": "#b91c1c", "running": "#1d4ed8",
-        "row_warn": "#fff4cc", "row_error": "#ffd6d6", "row_done": "#d9f2d9", "row_failed": "#ffb3b3",
+        "row_warn": "#fff4cc", "row_error": "#ffd6d6", "row_done": "#d9f2d9",
     },
 }
 _current = {"name": "light"}

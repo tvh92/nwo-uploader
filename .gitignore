@@ -5,3 +5,5 @@ _tmp/
 __pycache__/
 *.pyc
 _logs/
+_build/
+*.exe

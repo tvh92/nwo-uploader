@@ -1,6 +1,7 @@
 """Offline tests for the uploader's logic. Run:  python -m unittest discover tests"""
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -358,6 +359,35 @@ class ReviewFileTests(unittest.TestCase):
             api, blocks = wiki_upload.parse_review(p)
         self.assertEqual(api, "https://w/api.php")
         self.assertEqual([(n, r) for n, _, r in blocks], [("new.png", False), ("mine.png", True)])
+
+
+NL, TAB = chr(10), chr(9)
+
+
+class FileTypeAndLogTests(unittest.TestCase):
+    def test_real_type(self):
+        with tempfile.TemporaryDirectory() as d:
+            jpg = Path(d) / "x.png"
+            jpg.write_bytes(bytes([0xFF, 0xD8, 0xFF, 0xE0]) + b"0" * 20)
+            self.assertEqual(wc.real_type(jpg), "jpeg")
+            self.assertIn("really a JPEG", wc.type_problems(jpg, "x.png")[0][1])
+            self.assertEqual(wc.type_problems(jpg, "x.jpg"), [])          # renamed upload: fine
+            svg = Path(d) / "y.svg"
+            svg.write_text('<?xml version="1.0"?>' + NL + '<svg xmlns="http://www.w3.org/2000/svg"/>')
+            self.assertEqual(wc.type_problems(svg, "y.svg"), [])
+
+    def test_prune_log(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / wc.LOG_NAME
+            now = time.strftime('%Y-%m-%d %H:%M:%S')
+            rows = [["OK", "old.png", "old.png", "api", "2020-01-01 10:00:00"], ["OK", "legacy.png"],
+                    ["OK", "new.png", "new.png", "api", now]]
+            log.write_text("".join(TAB.join(r) + NL for r in rows), encoding="utf-8")
+            self.assertEqual(wc.prune_log(d, 6), 2)
+            self.assertEqual(list(wc.read_log(d)), ["new.png"])
+            self.assertEqual(wc.prune_log(d, 0), 0)                      # 0: keep everything
+            self.assertEqual(wc.prune_log(d, 6, now=time.time() + 7 * 3600), 1)
+            self.assertFalse(log.exists())                               # nothing left: file gone
 
 
 if __name__ == "__main__":

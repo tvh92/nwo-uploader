@@ -124,13 +124,18 @@ def cmd_upload(args):
     api = api or cfg["api"]
     done = wc.read_log(folder, api, cfg["api"])
     wiki = wc.Wiki(api)
-    on_wiki = wiki.file_info([Path(n).name for n, _, r in entries if r])
+    on_wiki = wiki.file_info([Path(n).name for n, _, _ in entries])
+
+    def identical(n):
+        """The wiki's file of this name is this very file (so it's uploaded, logged or not)."""
+        sha = (on_wiki.get(Path(n).name) or {}).get("sha1")
+        return bool(sha) and (folder / n).exists() and sha == wc.file_sha1(folder / n)
     todo = []
     for n, t, r in entries:
         if r:      # replace only while it still differs from the wiki's copy
-            if (folder / n).exists() and (on_wiki.get(Path(n).name) or {}).get("sha1") != wc.file_sha1(folder / n):
+            if (folder / n).exists() and not identical(n):
                 todo.append((n, t, r))
-        elif n not in done:
+        elif n not in done and not identical(n):
             todo.append((n, t, r))
     missing = [n for n, _, _ in todo if not (folder / n).exists()]
     if missing:
@@ -151,6 +156,10 @@ def cmd_upload(args):
         sys.exit(str(ex))
 
     wcfg = wc.config_for(cfg, api)
+    try:
+        wc.prune_log(folder, wcfg.get("upload_log_hours", 6))
+    except OSError as ex:
+        print(f"      (couldn't tidy {wc.LOG_NAME}: {ex})")
     ok = fail = 0
     for i, (n, text, repl) in enumerate(todo, 1):
         comment = args.comment or (wcfg.get("reupload_comment") if repl else None) or wcfg["comment"]

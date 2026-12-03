@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import re
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -17,7 +18,9 @@ from urllib.parse import quote
 import requests
 import yaml
 
-HERE = Path(__file__).resolve().parent
+# The folder with config.yaml, credentials.ini and the window's own files: the script's folder, or the
+# exe's folder when it runs as a built exe (PyInstaller unpacks the code to a temporary folder).
+HERE = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 LOG_NAME = "_upload_log.txt"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
 USER_AGENT = "WikiBatchUploader/2.0 (personal bot script)"
@@ -34,6 +37,11 @@ BAD_NAME_CHARS = re.compile(r"[#<>\[\]|{}:/\\]")
 # big render is what times out or breaks on a shaky connection.
 CHUNKED_ABOVE = 8 * 2**20
 CHUNK_SIZE = 4 * 2**20
+# What a file really is, from its first bytes: (signature, type). WebP and SVG are checked apart.
+SIGNATURES = [(b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpeg"), (b"GIF87a", "gif"), (b"GIF89a", "gif")]
+EXT_TYPES = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg", "jpe": "jpeg", "gif": "gif", "webp": "webp", "svg": "svg"}
+TYPE_NAMES = {"png": ("PNG", "png"), "jpeg": ("JPEG", "jpg"), "gif": ("GIF", "gif"), "webp": ("WebP", "webp"),
+              "svg": ("SVG", "svg")}
 # Seconds to wait for an answer while guessing where a typed wiki's api.php is: a wrong guess shouldn't hang.
 PROBE_TIMEOUT = 8
 # What the wiki's upload warnings and errors mean, in plain words. {0} is the warning's value.
@@ -55,6 +63,7 @@ UPLOAD_PROBLEMS = {
     "file-too-large": "the file is too big for the wiki",
     "fileexists-no-change": "the wiki's file is already exactly this file",
     "verification-error": "the wiki rejected the file's contents",
+    "filetype-mime-mismatch": "the file's contents don't match its extension",
     "permissiondenied": "the bot account may not upload files (check the bot password's grants)",
     "mustbeloggedin": "not logged in",
     "ratelimited": "the wiki says too many uploads; try again in a while",
@@ -600,6 +609,42 @@ def name_problems(name, size=None, max_size=None, exts=()):
     return out
 
 
+def real_type(path):
+    """'png', 'jpeg', 'gif', 'webp' or 'svg' from the file's first bytes; None when it is none of them."""
+    with Path(path).open("rb") as fh:
+        head = fh.read(4096)
+    for sig, kind in SIGNATURES:
+        if head.startswith(sig):
+            return kind
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    text = head.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+    if text.startswith((b"<?xml", b"<svg", b"<!--", b"<!doctype svg")) and b"<svg" in head.lower():
+        return "svg"
+    return None
+
+
+def type_problems(path, upload_name):
+    """An error when the file's contents aren't what the upload name's extension says (a JPEG saved as
+    '.png'): the wiki refuses those. Only image types this tool takes are checked."""
+    want = EXT_TYPES.get(Path(upload_name).suffix.lower().lstrip("."))
+    if not want:
+        return []
+    try:
+        got = real_type(path)
+    except OSError:
+        return []
+    if got == want:
+        return []
+    if got is None:
+        if want == "svg":            # an SVG may start with a long comment; the wiki checks it anyway
+            return []
+        return [("error", f"this doesn't look like a {TYPE_NAMES[want][0]} file (damaged, or not an image)")]
+    name, ext = TYPE_NAMES[got]
+    return [("error", f"this is really a {name} file, not {TYPE_NAMES[want][0]}: give it a .{ext} name"
+                      " (Upload as)")]
+
+
 CLASH = "the same upload name as "
 
 
@@ -787,15 +832,22 @@ class Analyzer:
             self._glinks[code] = game_link(self.wiki, code, self.games[code])
         return self._glinks[code]
 
-    def scan(self, folder, default_game=None, done_names=(), subfolders=False):
+    def scan(self, folder, default_game=None, done_names=(), subfolders=False, files=None):
         """done_names: read_log's {local name: uploaded as} (a plain set of names works too).
-        subfolders: also take images in subfolders (their log key is 'sub/name.png')."""
+        subfolders: also take images in subfolders (their log key is 'sub/name.png').
+        files: only these images of the folder (e.g. files dropped on the window) instead of all."""
+        folder = Path(folder)
+        entries = self.make_entries(folder, list_images(folder, subfolders) if files is None else files,
+                                    default_game, done_names)
+        self.analyse(entries)
+        mark_name_clashes(entries)
+        return entries
+
+    def make_entries(self, folder, files, default_game=None, done_names=()):
+        """Entries for some images of a folder, not yet checked on the wiki (analyse does that)."""
         if not isinstance(done_names, dict):
             done_names = {n: n for n in done_names}
         folder = Path(folder)
-        found = folder.rglob("*") if subfolders else folder.iterdir()
-        files = sorted((p for p in found if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
-                       key=lambda p: p.relative_to(folder).as_posix().lower())
         entries = []
         for f in files:
             rel = f.relative_to(folder).as_posix()
@@ -807,8 +859,6 @@ class Analyzer:
                 e.game, e.game_source, e.game_reason = hinted, "filename", f"the filename ('from {hint}')"
             e.logged = rel in done_names
             entries.append(e)
-        self.analyse(entries)
-        mark_name_clashes(entries)
         return entries
 
     def analyse(self, entries):
@@ -823,6 +873,25 @@ class Analyzer:
         same = self.wiki.files_by_sha1([self.sha1(e.path) for e in entries if e.status != "uploading"])
         for e in entries:
             self._analyse_one(e, info, files, same)
+        self._check_replaced_pages([e for e in entries if e.replace and e.status in ("pending", "failed")])
+
+    def _check_replaced_pages(self, entries):
+        """A replacement keeps the wiki's file page as it is: say so when that page has no infobox and no
+        categories, so a bare page isn't kept by mistake."""
+        if not entries:
+            return
+        pages = self.wiki.page_info(["File:" + e.upload_name for e in entries], content=True)
+        for e in entries:
+            p = pages.get("File:" + e.upload_name) or {}
+            text = p.get("text") or ""
+            box = re.search(r"\{\{\s*infobox", text, re.I) if self.has_infobox else "{{" in text
+            cats = p.get("categories") or re.search(r"\[\[\s*category\s*:", text, re.I)
+            what = [w for w, have in (("infobox", box), ("categories", cats)) if not have]
+            if len(what) == 2:
+                e.notes.append(("warn", "the wiki's file page has no infobox and no categories; "
+                                        "replacing the file keeps that page as it is"))
+            elif what:
+                e.notes.append(("info", f"the wiki's file page has no {what[0]}"))
 
     def _pick_game(self, e, i):
         """Game from the article's '<X> in <game>' categories, unless the filename or the user chose one."""
@@ -879,6 +948,7 @@ class Analyzer:
         self._file_state(e, files.get(e.upload_name))
         if e.status in ("pending", "failed"):
             e.notes += name_problems(e.upload_name, e.path.stat().st_size, self.max_size, self.exts)
+            e.notes += type_problems(e.path, e.upload_name)
             sha = self.sha1(e.path) if same else None
             elsewhere = [n for n in (same or {}).get(sha, []) if wiki_name(n) != wiki_name(e.upload_name)]
             if elsewhere:
@@ -973,6 +1043,14 @@ class Analyzer:
         return "\n".join(lines) + "\n"
 
 
+def list_images(folder, subfolders=False):
+    """The images in a folder (and its subfolders, if asked), sorted by their path inside it."""
+    folder = Path(folder)
+    found = folder.rglob("*") if subfolders else folder.iterdir()
+    return sorted((p for p in found if p.suffix.lower() in IMAGE_EXTS and p.is_file()),
+                  key=lambda p: p.relative_to(folder).as_posix().lower())
+
+
 def file_sha1(path):
     h = hashlib.sha1()
     with Path(path).open("rb") as fh:
@@ -1008,3 +1086,33 @@ def append_log(folder, ok, name, why="", uploaded_as=None, api=""):
     with (Path(folder) / LOG_NAME).open("a", encoding="utf-8") as lf:
         lf.write(f"OK\t{name}\t{uploaded_as or name}\t{api}\t{when}\n" if ok
                  else f"FAIL\t{name}\t{why}\t{api}\t{when}\n")
+
+
+def prune_log(folder, keep_hours, now=None):
+    """Drop the upload log's lines older than keep_hours (lines without a time are older still); an empty
+    log is deleted. Returns how many lines went. keep_hours 0 or None keeps everything.
+
+    Nothing depends on the old lines: a file already on the wiki is recognised by its contents."""
+    log = Path(folder) / LOG_NAME
+    if not keep_hours or not log.exists():
+        return 0
+    cutoff = (now or time.time()) - keep_hours * 3600
+    keep, dropped = [], 0
+    for line in log.read_text(encoding="utf-8").splitlines():
+        parts = line.split("\t")
+        try:
+            when = time.mktime(time.strptime(parts[4], "%Y-%m-%d %H:%M:%S"))
+        except (IndexError, ValueError):
+            when = 0
+        if when >= cutoff:
+            keep.append(line)
+        else:
+            dropped += 1
+    if dropped:
+        if keep:
+            tmp = log.with_suffix(".tmp")
+            tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+            tmp.replace(log)
+        else:
+            log.unlink()
+    return dropped
